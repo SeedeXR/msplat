@@ -12,6 +12,7 @@
 #import <functional>
 #import <array>
 #import <mutex>
+#import <algorithm>
 
 // GPU profiling infrastructure.
 // PROFILE_GPU=1: per-CB total GPU time via completion handlers.
@@ -423,6 +424,30 @@ struct FusedTensorCache {
     MTensor v_xy, v_conic, v_colors_rast, v_opacity, v_depth;
     MTensor v_mean3d, v_scale, v_quat, v_features_dc, v_features_rest;
 
+    // Intersection-buffer size (gaussian_ids + packed_*, ~40 B/slot). The worst case,
+    // num_tiles * MAX_TILE_ELEMS, is ~2.6 GB at 4K while real totals run far below it,
+    // so size from what the latest finished iteration saw: the last tile_offsets entry
+    // (inclusive prefix sum), read without a sync. An aligned 4-byte read of shared
+    // memory sees this or the previous iteration's total; either is a fine estimate.
+    // bitonic_sort_per_tile clamps its writes to capacity, so an undersized buffer only
+    // drops the farthest gaussians of the overflowing tiles until the next resize.
+    int64_t pick_capacity(int nt, int np) {
+        const int64_t worst = (int64_t)nt * MAX_TILE_ELEMS;
+        int64_t want;
+        if (capacity <= 0 || num_tiles <= 0) {
+            want = (int64_t)np * 4;                       // first call: no history
+        } else if (nt != num_tiles) {
+            want = (int64_t)capacity * nt / num_tiles;    // resolution change: scale by tiles
+        } else {
+            int64_t seen = tile_offsets.data<int32_t>()[nt - 1];
+            // 0 = no iteration finished at this size yet (tile_offsets starts zeroed).
+            if (seen <= 0 || (seen * 3 > capacity && seen * 5 <= (int64_t)capacity * 4))
+                return capacity;                          // within 33-80% full: keep
+            want = seen * 3 / 2;
+        }
+        return std::clamp(want, std::min<int64_t>(worst, 1 << 16), worst);
+    }
+
     void ensure_forward(int np, int64_t cap, int ih, int iw, int nt,
                         id<MTLDevice> dev) {
         // Size fields are committed only after their allocations succeed: mtensor_empty
@@ -456,7 +481,7 @@ struct FusedTensorCache {
         }
         if (nt != num_tiles) {
             tile_bins = mtensor_empty(dev, {nt, 2}, DType::Int32);
-            tile_offsets = mtensor_empty(dev, {nt}, DType::Int32);
+            tile_offsets = mtensor_zeros(dev, {nt}, DType::Int32);  // 0 = no total yet
             tile_scatter_counters = mtensor_empty(dev, {nt}, DType::Int32);
             prealloc_bins = mtensor_empty(dev, {(int64_t)nt * MAX_TILE_ELEMS}, DType::Int64);
             num_tiles = nt;
@@ -547,14 +572,7 @@ static void forward_pipeline(
             overflow_warned = true;
         }
     }
-    // scatter_to_prealloc_bins clamps every tile counter to MAX_TILE_ELEMS, so the
-    // prefix sum over them cannot exceed num_tiles * MAX_TILE_ELEMS. This is the only
-    // hard bound available: a gaussian's tile footprint is unclamped, so no multiple
-    // of num_points bounds the total.
-    // ponytail: worst-case sizing (~40 B/slot: ~0.4 GB at 1.3 MP, ~2.6 GB at 4K) even
-    // with few gaussians. Upgrade path: pass capacity to bitonic_sort_per_tile, clamp
-    // its writes, and size from the previous iteration's tile_offsets total + headroom.
-    int64_t capacity = (int64_t)num_tiles * MAX_TILE_ELEMS;
+    int64_t capacity = g_tcache.pick_capacity(num_tiles, num_points);
     uint32_t channels = 3;
 
     // --- Cached buffer pool: only reallocate on dimension change (densification) ---
@@ -588,6 +606,7 @@ static void forward_pipeline(
     });
     auto cam_pos_arr = std::make_shared<std::array<float, 3>>(std::array<float, 3>{cam_pos[0], cam_pos[1], cam_pos[2]});
     uint32_t num_points_u32 = (uint32_t)num_points;
+    uint32_t capacity_u32 = (uint32_t)capacity;
     auto img_size_dim3 = std::make_shared<std::array<uint32_t, 4>>(std::array<uint32_t, 4>{img_width, img_height, 1, 0xDEAD});
     auto block_size_dim2 = std::make_shared<std::array<int32_t, 2>>(std::array<int32_t, 2>{RAST_BLOCK_X, RAST_BLOCK_Y});
 
@@ -597,7 +616,7 @@ static void forward_pipeline(
     if (std::getenv("BENCHMARK") && (diag_count == 100 || diag_count == 500 || diag_count == 1500)) {
             fprintf(stderr, "\n=== Roofline Dimensions (iter %d) ===\n", diag_count);
             fprintf(stderr, "  num_points:     %d\n", num_points);
-            fprintf(stderr, "  capacity:       %lld (= num_tiles * %d)\n", (long long)capacity, MAX_TILE_ELEMS);
+            fprintf(stderr, "  capacity:       %lld (worst case num_tiles * %d = %lld)\n", (long long)capacity, MAX_TILE_ELEMS, (long long)num_tiles * MAX_TILE_ELEMS);
             fprintf(stderr, "  img:            %u x %u = %u pixels\n", img_width, img_height, img_width * img_height);
             fprintf(stderr, "  tiles:          %d x %d = %d\n", tile_bounds_x, tile_bounds_y, num_tiles);
             fprintf(stderr, "  SH degree:      %u (bases: %u)\n", degree, (degree + 1) * (degree + 1));
@@ -667,6 +686,7 @@ static void forward_pipeline(
             ENC_BUF(enc, colors, 7); ENC_BUF(enc, opacities, 8);
             ENC_BUF(enc, packed_xy_opac, 9); ENC_BUF(enc, packed_conic, 10); ENC_BUF(enc, packed_rgb, 11);
             ENC_BUF(enc, tile_bins, 12);
+            ENC_SCALAR(enc, capacity_u32, 13);
             [enc dispatchThreadgroups:MTLSizeMake(num_tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
     };
@@ -754,22 +774,11 @@ static void forward_pipeline(
     // Zero cached buffers will be done inside the command encoder via blit.
     // (CPU memset would race with previous CB's GPU reads.)
 
-    // Compute K_max conservatively from CPU-side data (no GPU sync needed).
-    // avg_per_tile = capacity / num_tiles. Use 6x average to cover heavy-tailed
-    // tile distributions. Overestimate is cheap: empty chunks early-exit immediately.
-    if (num_tiles >= 400) {
-        // High-res: enough tiles for good GPU occupancy, skip chunking
-        K_max = 1;
-    } else {
-        uint32_t avg_per_tile = (uint32_t)(capacity / std::max(1, num_tiles));
-        uint32_t conservative_max = avg_per_tile * 6;  // 6x average — covers heavy-tailed distributions
-        K_max = (conservative_max + CHUNK_SIZE - 1) / CHUNK_SIZE;
-        if (K_max < 2) K_max = 2;
-        // A tile's range is capped at MAX_TILE_ELEMS by the scatter kernel, so any
-        // chunk beyond this is always empty.
-        uint32_t abs_max = (MAX_TILE_ELEMS + CHUNK_SIZE - 1) / CHUNK_SIZE;
-        if (K_max > abs_max) K_max = abs_max;
-    }
+    // High-res (>= 400 tiles) has enough occupancy without chunking. Otherwise use as
+    // many chunks as the fullest possible tile needs: the scatter kernel caps a tile at
+    // MAX_TILE_ELEMS, and empty chunks early-exit. (Must not derive from capacity: it
+    // tracks the observed total, and too few chunks silently skips gaussians.)
+    K_max = (num_tiles >= 400) ? 1 : (MAX_TILE_ELEMS + CHUNK_SIZE - 1) / CHUNK_SIZE;
     if (K_max > 1) {
         g_tcache.ensure_chunks(K_max, img_height, img_width, ctx->device);
     }
@@ -866,8 +875,7 @@ std::tuple<MTensor, float> msplat_train_step(
             overflow_warned = true;
         }
     }
-    // Same bound as forward_pipeline (tile counters clamped to MAX_TILE_ELEMS).
-    int64_t capacity = (int64_t)num_tiles * MAX_TILE_ELEMS;
+    int64_t capacity = g_tcache.pick_capacity(num_tiles, num_points);
     uint32_t channels = 3;
 
     // --- Cached buffer pool ---
@@ -918,6 +926,7 @@ std::tuple<MTensor, float> msplat_train_step(
     });
     auto cam_pos_arr = std::make_shared<std::array<float, 3>>(std::array<float, 3>{cam_pos[0], cam_pos[1], cam_pos[2]});
     uint32_t num_points_u32 = (uint32_t)num_points;
+    uint32_t capacity_u32 = (uint32_t)capacity;
     auto img_size_dim3 = std::make_shared<std::array<uint32_t, 4>>(std::array<uint32_t, 4>{img_width, img_height, 1, 0xDEAD});
     auto block_size_dim2 = std::make_shared<std::array<int32_t, 2>>(std::array<int32_t, 2>{RAST_BLOCK_X, RAST_BLOCK_Y});
     // tile_bounds for rasterize kernels must be 16x16 tile counts (tile_bins granularity)
@@ -931,16 +940,7 @@ std::tuple<MTensor, float> msplat_train_step(
     // --- K_max for chunked rasterization ---
     uint32_t K_max = 1;
     constexpr uint32_t CHUNK_SIZE = 512;
-    if (num_tiles >= 400) {
-        K_max = 1;
-    } else {
-        uint32_t avg_per_tile = (uint32_t)(capacity / std::max(1, num_tiles));
-        uint32_t conservative_max = avg_per_tile * 6;
-        K_max = (conservative_max + CHUNK_SIZE - 1) / CHUNK_SIZE;
-        if (K_max < 2) K_max = 2;
-        uint32_t abs_max = (MAX_TILE_ELEMS + CHUNK_SIZE - 1) / CHUNK_SIZE;
-        if (K_max > abs_max) K_max = abs_max;
-    }
+    K_max = (num_tiles >= 400) ? 1 : (MAX_TILE_ELEMS + CHUNK_SIZE - 1) / CHUNK_SIZE;  // see forward_pipeline
     if (K_max > 1) {
         g_tcache.ensure_chunks(K_max, img_height, img_width, ctx->device);
     }
@@ -1007,6 +1007,7 @@ std::tuple<MTensor, float> msplat_train_step(
             ENC_BUF(enc, colors, 7); ENC_BUF(enc, opacities, 8);
             ENC_BUF(enc, packed_xy_opac, 9); ENC_BUF(enc, packed_conic, 10); ENC_BUF(enc, packed_rgb, 11);
             ENC_BUF(enc, tile_bins, 12);
+            ENC_SCALAR(enc, capacity_u32, 13);
             [enc dispatchThreadgroups:MTLSizeMake(num_tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
     };

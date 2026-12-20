@@ -1,5 +1,31 @@
 # Changelog
 
+## v1.2.2 — Adaptive intersection buffers + upstream rasterizer work
+
+- **Intersection buffers sized from observed totals.** `gaussian_ids` + `packed_*`
+  (~40 B/slot) were always `num_tiles * MAX_TILE_ELEMS` slots. They now follow the
+  total the latest finished iteration produced (last `tile_offsets` entry, read
+  without a sync): kept while 33–80% full, else resized to 1.5x observed; scaled by
+  the tile ratio on a resolution change. Garden full-res 7K: 3.0M slots at the end
+  vs 8.9M worst case (~120 MB vs ~356 MB); the gap grows with resolution (worst case
+  was ~2.6 GB at 4K). PSNR 25.77 vs 25.79 (noise).
+- **`bitonic_sort_per_tile` bounds its writes by capacity.** An undersized buffer
+  (e.g. one or two iterations after a jump in scene size) drops the farthest
+  gaussians of the overflowing tiles instead of writing past the end; verified safe
+  with capacity forced to 20k slots.
+- `K_max` is pinned to the per-tile maximum (it was derived from capacity, which only
+  equalled the worst case by accident; a smaller capacity would have silently cut
+  chunks).
+- **Upstream PR #8, rasterizer commit (1c43c5d):** threadgroup reads instead of
+  `simd_broadcast` and per-subtile candidate compaction in the rasterizers. Its Morton
+  reordering commit was left out: at small renders every tile hits the 2048 cap, and
+  Morton order turns the dropped gaussians into spatial clusters (garden `-d 4` 7K:
+  ~190k vs ~237k gaussians, -0.1 to -0.2 dB).
+- Upstream PR #6 (autorelease pool) not taken: RSS is flat at fixed splat count
+  (2k/10k/20k steps: 732/736/733 MB) since the v1.1.4 MTensor ownership fix.
+  Upstream PR #9 (core as a Swift package) not taken: the author marks it WIP and
+  non-running, and it removes the CMake build that CI and gsplata depend on.
+
 ## v1.2.1 — Merge upstream v1.1.4
 
 Brings upstream's v1.1.4 (rayanht/msplat) into the v1.2 line: `K_max` bounded by
