@@ -70,6 +70,20 @@ jobs:
           test -s /tmp/smoke.ply || { echo "::error::no PLY written"; exit 1; }
           echo "piped smoke OK"
 
+      - name: Resolution-change regression (chunk buffers resize at step 3000)
+        run: |
+          SCENE=datasets/mipnerf360/garden
+          if [ ! -f "$SCENE/sparse/0/cameras.bin" ]; then
+            echo "garden dataset not present (LFS) — skipping"; exit 0
+          fi
+          # v1.2.0 diverged here (loss ~0.08 -> ~0.6 at the step-3000 resolution change)
+          # because depth-chunk buffers were not resized; healthy runs stay < 0.15.
+          loss=$(./build/msplat "$SCENE" -n 3200 -d 4 --progress-every 3200 --progress-format jsonl \
+                   -o /tmp/reschange.ply | grep -o '"loss":[0-9.]*' | tail -1 | cut -d: -f2)
+          echo "final loss: $loss"
+          awk -v l="$loss" 'BEGIN { exit !(l != "" && l < 0.3) }' \
+            || { echo "::error::loss $loss after resolution change — training diverged"; exit 1; }
+
       - name: Man-page coverage (every CLI option is documented)
         run: |
           # roff escapes hyphens as "\-"; strip backslashes before matching.

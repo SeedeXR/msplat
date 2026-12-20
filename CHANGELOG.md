@@ -1,5 +1,30 @@
 # Changelog
 
+## v1.2.1 — Merge upstream v1.1.4
+
+Brings upstream's v1.1.4 (rayanht/msplat) into the v1.2 line: `K_max` bounded by
+the per-tile cap (faster downscaled phases), `MTensor` ownership/leak fixes (lower
+peak RSS), nil-buffer allocation now throws, chunk-buffer resize on resolution
+change, backward-rasterizer transmittance fix at the alpha cap, corrected
+`PROFILE_STAGES` timing, and the `MSPLAT_GPUTRACE*` capture tooling. Details in
+the v1.1.4 entry below. The v1.2 CLI contract (progress, jsonl, signals, exit
+codes, flags) is unchanged. Fork-local trims on top: the `BENCHMARK` per-tile
+`[diag]` intersection printout was dropped from the train-step hot path, and
+`MTensor` assignment is a single copy-and-swap operator.
+
+- **Fixes found in review:** a GPU capture that the run outlives (Ctrl-C, short
+  `-n`, `MSPLAT_GPUTRACE_ITERS=0`) is now closed after the loop; `MSPLAT_GPUTRACE`
+  must end in `.gputrace` (it was `removeItemAtPath`'d unchecked, so a mistyped
+  folder path was deleted); `FusedTensorCache` commits buffer-size fields only after
+  every allocation succeeds, so a caught allocation failure can't leave short
+  buffers that the next step writes past.
+- **CI:** a garden `-n 3200 -d 4` run asserts loss stays < 0.3 across the step-3000
+  resolution change. v1.2.0 fails it (loss 0.08 -> 0.62: chunk buffers were not
+  resized); v1.2.1 ends at 0.06.
+- Known ceiling: intersection buffers are sized `num_tiles * 2048` (~0.4 GB at
+  1.3 MP, ~2.6 GB at 4K) regardless of gaussian count — see the `ponytail:` note in
+  `msplat_metal.mm` for the upgrade path.
+
 ## v1.2.0 — Pipeline-friendly CLI, resource governance, docs (unreleased)
 
 Hardens the standalone binary into a well-behaved pipeline trainer (GSplata,
@@ -78,6 +103,49 @@ garden 7K (`-d 1`, default progressive schedule) trains end-to-end in **174 s at
 the two backgrounds are within noise). Matching the README command exactly
 (`--num-downscales 0`, full-res throughout) reproduces **25.67 / 0.7835** vs the
 v1.1.3 README's 25.68 / 0.783 — i.e. **no quality regression** from the v1.2 work.
+
+## v1.1.4 — Depth-chunk bounds
+
+- **`K_max` bounded by the per-tile cap.** The number of 512-gaussian depth chunks
+  a tile is split into was derived from `capacity` (`num_points * 16`), a buffer
+  size rather than an intersection count. `scatter_to_prealloc_bins` clamps every
+  tile to `MAX_TILE_ELEMS`, so 4 chunks cover any tile; it was dispatching ~190.
+  **garden 7K at the default 2 downscales: 44s → 36s.** Full-resolution runs never
+  chunk, so `--num-downscales 0` is unchanged.
+- **Chunk buffers resize on a resolution change.** `ensure_chunks` compared against
+  `img_height`/`img_width`, which `ensure_forward` had already updated, so the guard
+  never fired and the buffers kept the previous resolution's size. Reachable
+  whenever chunking is active at more than one resolution.
+- **Packed buffers sized by a provable bound.** `num_tiles * MAX_TILE_ELEMS`
+  replaces `num_points * 16`, which bounded nothing — a gaussian's tile footprint
+  is unclamped, so the sort could write past the end of the packed buffers.
+- **`MTensor` owns its buffer.** It held a retained `id<MTLBuffer>` with no
+  destructor, no copy constructor and no move constructor, so every tensor that
+  went out of scope leaked and every reallocation in `ensure_forward` /
+  `ensureCapacity` dropped the old buffer's only reference. `reset()`'s
+  `CFRelease` also sat behind `#ifdef __OBJC__`, so the same header freed memory
+  when included from a `.mm` and silently did not from a `.cpp` — `model.cpp` and
+  `input_data.cpp` are `.cpp`. Adds the full set plus an `_ownsBuffer` flag, so
+  the non-owning alias from `view()` stays non-owning through a copy.
+  **garden 7K peak RSS: 12.9 GB → 11.0 GB.**
+- **Failed allocations throw.** `newBufferWithLength` returns nil rather than
+  raising; the nil reached a compute encoder and faulted the kernel on a null
+  dereference, reported as GPU corruption with no trace of the allocation that
+  failed.
+- **Transmittance recovered for capped gaussians.** The backward rasterizers skipped
+  `T *= 1/(1-alpha)` when `alpha` hit the 0.999 cap, leaving T too small for every
+  nearer gaussian on that pixel. The cap now zeroes only the sigma-routed gradients
+  (`v_conic`, `v_xy`, `v_opacity`), which are genuinely zero there.
+- **Per-stage GPU profiling reported real times.** `PROFILE_STAGES` applied the mach
+  timebase to counter timestamps that are already nanoseconds, scaling every stage
+  by 41.67x.
+- Metal shaders compile with `-frecord-sources -gline-tables-only`, so a `.gputrace`
+  carries shader source and per-line cost in Xcode. Neither flag changes codegen.
+- `msplat_begin_gpu_capture` / `msplat_end_gpu_capture` write a `.gputrace`
+  document; the CLI exposes them via `MSPLAT_GPUTRACE`, `MSPLAT_GPUTRACE_STEP`
+  and `MSPLAT_GPUTRACE_ITERS`. Requires `METAL_CAPTURE_ENABLED=1`.
+- `BENCHMARK=1` reports per-resolution-phase timings, refine/densify share, and
+  intersection counts against the per-tile cap.
 
 ## v1.1.3 — Fused kernels + pre-allocated tile bins
 

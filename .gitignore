@@ -61,3 +61,6 @@ datasets/mipnerf360/*/
 datasets/mipnerf360/garden/images_*
 datasets/mipnerf360/garden/poses_bounds.npy
 datasets/*.txt
+
+# GPU traces
+*.gputrace
