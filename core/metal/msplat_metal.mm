@@ -131,7 +131,8 @@ struct MetalContext {
     id<MTLComputePipelineState> project_and_sh_forward_kernel_cpso;
     id<MTLComputePipelineState> nd_rasterize_forward_kernel_cpso;
     // Tile-local sorting
-    id<MTLComputePipelineState> scatter_to_prealloc_bins_kernel_cpso;
+    id<MTLComputePipelineState> count_tile_hits_kernel_cpso;
+    id<MTLComputePipelineState> scatter_to_tile_keys_kernel_cpso;
     id<MTLComputePipelineState> bitonic_sort_per_tile_kernel_cpso;
     // Prefix sum
     id<MTLComputePipelineState> prefix_sum_kernel_cpso;
@@ -234,7 +235,8 @@ MetalContext* init_msplat_metal_context() {
     ctx->project_and_sh_forward_kernel_cpso       = load(@"project_and_sh_forward_kernel");
     ctx->nd_rasterize_forward_kernel_cpso         = load(@"nd_rasterize_forward_kernel");
     // Tile-local sorting
-    ctx->scatter_to_prealloc_bins_kernel_cpso      = load(@"scatter_to_prealloc_bins_kernel");
+    ctx->count_tile_hits_kernel_cpso               = load(@"count_tile_hits_kernel");
+    ctx->scatter_to_tile_keys_kernel_cpso          = load(@"scatter_to_tile_keys_kernel");
     ctx->bitonic_sort_per_tile_kernel_cpso        = load(@"bitonic_sort_per_tile_kernel");
     // Prefix sum
     ctx->prefix_sum_kernel_cpso                   = load(@"prefix_sum_kernel");
@@ -381,10 +383,6 @@ void msplat_drain_stage_times(std::vector<double> stage_times[], int max_stages,
 #define RAST_BLOCK_X 8
 #define RAST_BLOCK_Y 8
 
-// Must match MAX_TILE_ELEMS in msplat_metal.metal — scatter_to_prealloc_bins_kernel
-// drops anything past this, so a tile's gaussian range can never exceed it.
-#define MAX_TILE_ELEMS 2048
-
 // Cached buffer pool — all intermediate GPU buffers are reused across iterations.
 // Sizes only change at densification (every 100 steps); between densifications
 // this eliminates all per-iteration GPU allocations.
@@ -402,14 +400,13 @@ struct FusedTensorCache {
     MTensor tile_bins, loss_sum;
 
     // Tile-local sorting buffers
-    MTensor tile_offsets, tile_scatter_counters;
-    MTensor prealloc_bins;  // [num_tiles × MAX_TILE_ELEMS] uint64 — pre-allocated per-tile bins
+    MTensor tile_offsets;          // inclusive prefix sum of tile_scatter_counters
+    MTensor tile_scatter_counters; // exact per-tile intersection counts
+    MTensor tile_fill;             // per-tile write cursors for scatter_to_tile_keys
+    MTensor isect_keys, sort_scratch;  // [capacity] uint64 (depth << 32 | gaussian)
 
     // Multi-threadgroup prefix sum temp buffer
     MTensor block_totals;
-
-    // Intersection overflow detection
-    MTensor overflow_flag;
 
     // Depth-chunked rasterization buffers
     int chunk_K_max = 0;
@@ -424,15 +421,20 @@ struct FusedTensorCache {
     MTensor v_xy, v_conic, v_colors_rast, v_opacity, v_depth;
     MTensor v_mean3d, v_scale, v_quat, v_features_dc, v_features_rest;
 
-    // Intersection-buffer size (gaussian_ids + packed_*, ~40 B/slot). The worst case,
-    // num_tiles * MAX_TILE_ELEMS, is ~2.6 GB at 4K while real totals run far below it,
-    // so size from what the latest finished iteration saw: the last tile_offsets entry
-    // (inclusive prefix sum), read without a sync. An aligned 4-byte read of shared
-    // memory sees this or the previous iteration's total; either is a fine estimate.
-    // bitonic_sort_per_tile clamps its writes to capacity, so an undersized buffer only
-    // drops the farthest gaussians of the overflowing tiles until the next resize.
+    // Intersection-buffer size (gaussian_ids + packed_* + isect_keys + sort_scratch,
+    // ~56 B/slot), sized from what the latest finished iteration needed: the last
+    // tile_offsets entry (inclusive prefix sum of exact per-tile counts), read without a
+    // sync. An aligned 4-byte read of shared memory sees this or the previous
+    // iteration's total; either is a fine estimate. Kept while 20-80% full, else resized
+    // to 1.5x; scaled by the tile ratio on a resolution change and by gaussian growth
+    // after a densify. The kernels drop intersections past capacity rather than write
+    // out of bounds, so an undersized buffer costs a few iterations of missing tiles.
     int64_t pick_capacity(int nt, int np) {
-        const int64_t worst = (int64_t)nt * MAX_TILE_ELEMS;
+        // Ceiling for pathological scenes. np*nt is a hard bound (a gaussian hits a tile
+        // at most once) and is the one that binds at small renders; elsewhere cap at the
+        // old per-tile-bin worst case or 32 tiles per gaussian, whichever is larger.
+        const int64_t ceiling = std::min<int64_t>({(int64_t)np * nt,
+            std::max<int64_t>((int64_t)nt * 2048, (int64_t)np * 32), (int64_t)INT32_MAX});
         int64_t want;
         if (capacity <= 0 || num_tiles <= 0) {
             want = (int64_t)np * 4;                       // first call: no history
@@ -441,11 +443,25 @@ struct FusedTensorCache {
         } else {
             int64_t seen = tile_offsets.data<int32_t>()[nt - 1];
             // 0 = no iteration finished at this size yet (tile_offsets starts zeroed).
-            if (seen <= 0 || (seen * 3 > capacity && seen * 5 <= (int64_t)capacity * 4))
-                return capacity;                          // within 33-80% full: keep
+            if (seen <= 0) return capacity;
+            if (np > fwd_num_points && fwd_num_points > 0)
+                seen = seen * np / fwd_num_points;        // a densify just added gaussians
+            if (seen * 5 > capacity && seen * 5 <= (int64_t)capacity * 4)
+                return capacity;                          // within 20-80% full: keep
             want = seen * 3 / 2;
         }
-        return std::clamp(want, std::min<int64_t>(worst, 1 << 16), worst);
+        return std::clamp<int64_t>(want, std::min<int64_t>(ceiling, 1 << 16), ceiling);
+    }
+
+    // Largest tile of the latest finished iteration, from tile_offsets (sync-free, as in
+    // pick_capacity); 0 when nothing has finished at this size yet. O(num_tiles), so
+    // only called for small renders.
+    int max_tile_count() {
+        if (num_tiles <= 0) return 0;
+        const int32_t *off = tile_offsets.data<int32_t>();
+        int m = off[0];
+        for (int t = 1; t < num_tiles; t++) m = std::max(m, off[t] - off[t - 1]);
+        return m;
     }
 
     void ensure_forward(int np, int64_t cap, int ih, int iw, int nt,
@@ -468,6 +484,8 @@ struct FusedTensorCache {
             packed_xy_opac = mtensor_empty(dev, {cap, 3}, DType::Float32);
             packed_conic = mtensor_empty(dev, {cap, 3}, DType::Float32);
             packed_rgb = mtensor_empty(dev, {cap, 3}, DType::Float32);
+            isect_keys = mtensor_empty(dev, {cap}, DType::Int64);
+            sort_scratch = mtensor_empty(dev, {cap}, DType::Int64);
             capacity = cap;
         }
         if (ih != img_height || iw != img_width) {
@@ -483,14 +501,11 @@ struct FusedTensorCache {
             tile_bins = mtensor_empty(dev, {nt, 2}, DType::Int32);
             tile_offsets = mtensor_zeros(dev, {nt}, DType::Int32);  // 0 = no total yet
             tile_scatter_counters = mtensor_empty(dev, {nt}, DType::Int32);
-            prealloc_bins = mtensor_empty(dev, {(int64_t)nt * MAX_TILE_ELEMS}, DType::Int64);
+            tile_fill = mtensor_empty(dev, {nt}, DType::Int32);  // blit-zeroed every step
             num_tiles = nt;
         }
         if (!loss_sum.defined()) {
             loss_sum = mtensor_empty(dev, {1}, DType::Float32);
-        }
-        if (!overflow_flag.defined()) {
-            overflow_flag = mtensor_empty(dev, {1}, DType::Int32);
         }
     }
 
@@ -523,6 +538,19 @@ struct FusedTensorCache {
     }
 };
 static FusedTensorCache g_tcache;
+
+// Depth chunks for small renders (< 400 tiles, too few threadgroups otherwise): enough
+// chunks of >= 512 gaussians to spread the largest tile, at most 16 (chunk buffers are
+// K x pixels). The rasterizers give the last chunk whatever remains of a tile, so an
+// estimate that lags the scene costs balance, never gaussians.
+static void plan_chunks(int num_tiles, uint32_t &K_max, uint32_t &chunk_size) {
+    chunk_size = 512;
+    if (num_tiles >= 400) { K_max = 1; return; }
+    int m = g_tcache.max_tile_count();
+    if (m <= 0) m = 2048;  // nothing measured at this size yet
+    K_max = std::clamp<uint32_t>((uint32_t)(m + 511) / 512, 2, 16);
+    chunk_size = std::max<uint32_t>(512, ((uint32_t)m + K_max - 1) / K_max);
+}
 
 // Reads the most recently completed iteration's accumulated loss and normalizes
 // it the same way msplat_train_step does. Only valid right AFTER msplat_gpu_sync()
@@ -558,20 +586,6 @@ static void forward_pipeline(
 
     // --- Overflow check: detect per-tile overflow (> 2048 gaussians in a tile) ---
     // Only warn once to avoid noisy output (per-tile overflow is common at >1M gaussians)
-    static bool overflow_warned = false;
-    static int iter_count_oc = 0;
-    iter_count_oc++;
-    bool num_points_changed = (num_points != g_tcache.fwd_num_points && g_tcache.fwd_num_points > 0);
-    if (!overflow_warned && g_tcache.overflow_flag.defined() && g_tcache.fwd_num_points > 0
-        && (num_points_changed || (iter_count_oc % 100) == 1)) {
-        ctx->syncCB();
-        int32_t flag_val = *g_tcache.overflow_flag.data<int32_t>();
-        if (flag_val > 0) {
-            fprintf(stderr, "WARNING: per-tile overflow (>2048 gaussians in a tile). "
-                    "Some gaussians were dropped from overfull tiles.\n");
-            overflow_warned = true;
-        }
-    }
     int64_t capacity = g_tcache.pick_capacity(num_tiles, num_points);
     uint32_t channels = 3;
 
@@ -616,7 +630,7 @@ static void forward_pipeline(
     if (std::getenv("BENCHMARK") && (diag_count == 100 || diag_count == 500 || diag_count == 1500)) {
             fprintf(stderr, "\n=== Roofline Dimensions (iter %d) ===\n", diag_count);
             fprintf(stderr, "  num_points:     %d\n", num_points);
-            fprintf(stderr, "  capacity:       %lld (worst case num_tiles * %d = %lld)\n", (long long)capacity, MAX_TILE_ELEMS, (long long)num_tiles * MAX_TILE_ELEMS);
+            fprintf(stderr, "  capacity:       %lld intersections\n", (long long)capacity);
             fprintf(stderr, "  img:            %u x %u = %u pixels\n", img_width, img_height, img_width * img_height);
             fprintf(stderr, "  tiles:          %d x %d = %d\n", tile_bounds_x, tile_bounds_y, num_tiles);
             fprintf(stderr, "  SH degree:      %u (bases: %u)\n", degree, (degree + 1) * (degree + 1));
@@ -654,16 +668,14 @@ static void forward_pipeline(
 
     auto encode_prefix_map = [&](id<MTLComputeCommandEncoder> enc) {
         uint32_t num_tiles_u32 = (uint32_t)num_tiles;
-        // 1. scatter_to_prealloc_bins (replaces count_intersections + scatter_to_tiles)
+        // 1. count_tile_hits (exact per-tile counts)
         {
-            NSUInteger tpg = MIN(ctx->scatter_to_prealloc_bins_kernel_cpso.maxTotalThreadsPerThreadgroup, (NSUInteger)num_points);
-            [enc setComputePipelineState:ctx->scatter_to_prealloc_bins_kernel_cpso];
-            ENC_SCALAR(enc, num_points_u32, 0); ENC_BUF(enc, xys, 1); ENC_BUF(enc, depths, 2);
-            ENC_BUF(enc, radii_out, 3); ENC_BUF(enc, aabb, 4);
-            [enc setBytes:tile_bounds_arr->data() length:sizeof(*tile_bounds_arr) atIndex:5];
-            ENC_BUF(enc, g_tcache.tile_scatter_counters, 6);
-            ENC_BUF(enc, g_tcache.prealloc_bins, 7);
-            ENC_BUF(enc, g_tcache.overflow_flag, 8);
+            NSUInteger tpg = MIN(ctx->count_tile_hits_kernel_cpso.maxTotalThreadsPerThreadgroup, (NSUInteger)num_points);
+            [enc setComputePipelineState:ctx->count_tile_hits_kernel_cpso];
+            ENC_SCALAR(enc, num_points_u32, 0); ENC_BUF(enc, xys, 1);
+            ENC_BUF(enc, radii_out, 2); ENC_BUF(enc, aabb, 3);
+            [enc setBytes:tile_bounds_arr->data() length:sizeof(*tile_bounds_arr) atIndex:4];
+            ENC_BUF(enc, g_tcache.tile_scatter_counters, 5);
             [enc dispatchThreads:MTLSizeMake(num_points, 1, 1) threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -675,11 +687,24 @@ static void forward_pipeline(
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg2, 1, 1)];
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        // 3. bitonic_sort_per_tile (reads prealloc_bins, writes packed + tile_bins)
+        // 3. scatter_to_tile_keys (keys into each tile's [offset - count, offset) range)
+        {
+            NSUInteger tpg = MIN(ctx->scatter_to_tile_keys_kernel_cpso.maxTotalThreadsPerThreadgroup, (NSUInteger)num_points);
+            [enc setComputePipelineState:ctx->scatter_to_tile_keys_kernel_cpso];
+            ENC_SCALAR(enc, num_points_u32, 0); ENC_BUF(enc, xys, 1); ENC_BUF(enc, depths, 2);
+            ENC_BUF(enc, radii_out, 3); ENC_BUF(enc, aabb, 4);
+            [enc setBytes:tile_bounds_arr->data() length:sizeof(*tile_bounds_arr) atIndex:5];
+            ENC_BUF(enc, g_tcache.tile_fill, 6); ENC_BUF(enc, g_tcache.isect_keys, 7);
+            ENC_BUF(enc, g_tcache.tile_offsets, 8); ENC_BUF(enc, g_tcache.tile_scatter_counters, 9);
+            ENC_SCALAR(enc, capacity_u32, 10);
+            [enc dispatchThreads:MTLSizeMake(num_points, 1, 1) threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+        }
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        // 4. bitonic_sort_per_tile (sorts keys, writes packed + tile_bins)
         {
             [enc setComputePipelineState:ctx->bitonic_sort_per_tile_kernel_cpso];
             ENC_BUF(enc, g_tcache.tile_offsets, 0); ENC_BUF(enc, g_tcache.tile_scatter_counters, 1);
-            ENC_BUF(enc, g_tcache.prealloc_bins, 2);
+            ENC_BUF(enc, g_tcache.isect_keys, 2);
             ENC_BUF(enc, gaussian_ids, 3);
             ENC_SCALAR(enc, num_tiles_u32, 4);
             ENC_BUF(enc, xys, 5); ENC_BUF(enc, conics, 6);
@@ -687,13 +712,14 @@ static void forward_pipeline(
             ENC_BUF(enc, packed_xy_opac, 9); ENC_BUF(enc, packed_conic, 10); ENC_BUF(enc, packed_rgb, 11);
             ENC_BUF(enc, tile_bins, 12);
             ENC_SCALAR(enc, capacity_u32, 13);
+            ENC_BUF(enc, g_tcache.sort_scratch, 14);
             [enc dispatchThreadgroups:MTLSizeMake(num_tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
     };
 
     // K_max for chunked rasterization — set after GPU readback
     uint32_t K_max = 1;
-    constexpr uint32_t CHUNK_SIZE = 512;
+    uint32_t CHUNK_SIZE = 512;  // set by plan_chunks
 
     auto encode_rast_fwd_monolithic = [&](id<MTLComputeCommandEncoder> enc) {
         MTLSize num_tg = MTLSizeMake((img_width + RAST_BLOCK_X - 1) / RAST_BLOCK_X, (img_height + RAST_BLOCK_Y - 1) / RAST_BLOCK_Y, 1);
@@ -774,11 +800,7 @@ static void forward_pipeline(
     // Zero cached buffers will be done inside the command encoder via blit.
     // (CPU memset would race with previous CB's GPU reads.)
 
-    // High-res (>= 400 tiles) has enough occupancy without chunking. Otherwise use as
-    // many chunks as the fullest possible tile needs: the scatter kernel caps a tile at
-    // MAX_TILE_ELEMS, and empty chunks early-exit. (Must not derive from capacity: it
-    // tracks the observed total, and too few chunks silently skips gaussians.)
-    K_max = (num_tiles >= 400) ? 1 : (MAX_TILE_ELEMS + CHUNK_SIZE - 1) / CHUNK_SIZE;
+    plan_chunks(num_tiles, K_max, CHUNK_SIZE);
     if (K_max > 1) {
         g_tcache.ensure_chunks(K_max, img_height, img_width, ctx->device);
     }
@@ -793,7 +815,7 @@ static void forward_pipeline(
             id<MTLBlitCommandEncoder> blit = [command_buffer blitCommandEncoder];
             // tile_bins written by sort kernel, tile_counts no longer used
             [blit fillBuffer:loss_sum.buffer() range:NSMakeRange(0, loss_sum.nbytes()) value:0];
-            [blit fillBuffer:g_tcache.overflow_flag.buffer() range:NSMakeRange(0, g_tcache.overflow_flag.nbytes()) value:0];
+            [blit fillBuffer:g_tcache.tile_fill.buffer() range:NSMakeRange(0, g_tcache.tile_fill.nbytes()) value:0];
             [blit fillBuffer:g_tcache.tile_scatter_counters.buffer() range:NSMakeRange(0, g_tcache.tile_scatter_counters.nbytes()) value:0];
             [blit endEncoding];
 
@@ -861,20 +883,6 @@ std::tuple<MTensor, float> msplat_train_step(
 
     // --- Overflow check: detect per-tile overflow (> 2048 gaussians in a tile) ---
     // Only warn once to avoid noisy output (per-tile overflow is common at >1M gaussians)
-    static bool overflow_warned = false;
-    static int iter_count_oc = 0;
-    iter_count_oc++;
-    bool num_points_changed = (num_points != g_tcache.fwd_num_points && g_tcache.fwd_num_points > 0);
-    if (!overflow_warned && g_tcache.overflow_flag.defined() && g_tcache.fwd_num_points > 0
-        && (num_points_changed || (iter_count_oc % 100) == 1)) {
-        ctx->syncCB();
-        int32_t flag_val = *g_tcache.overflow_flag.data<int32_t>();
-        if (flag_val > 0) {
-            fprintf(stderr, "WARNING: per-tile overflow (>2048 gaussians in a tile). "
-                    "Some gaussians were dropped from overfull tiles.\n");
-            overflow_warned = true;
-        }
-    }
     int64_t capacity = g_tcache.pick_capacity(num_tiles, num_points);
     uint32_t channels = 3;
 
@@ -939,14 +947,14 @@ std::tuple<MTensor, float> msplat_train_step(
 
     // --- K_max for chunked rasterization ---
     uint32_t K_max = 1;
-    constexpr uint32_t CHUNK_SIZE = 512;
-    K_max = (num_tiles >= 400) ? 1 : (MAX_TILE_ELEMS + CHUNK_SIZE - 1) / CHUNK_SIZE;  // see forward_pipeline
+    uint32_t CHUNK_SIZE = 512;  // set by plan_chunks
+    plan_chunks(num_tiles, K_max, CHUNK_SIZE);
     if (K_max > 1) {
         g_tcache.ensure_chunks(K_max, img_height, img_width, ctx->device);
     }
 
     uint32_t bwd_K_max = K_max;
-    constexpr uint32_t BWD_CHUNK_SIZE = 512;
+    uint32_t BWD_CHUNK_SIZE = CHUNK_SIZE;  // backward must split tiles exactly like forward
 
     // ========================== FORWARD ENCODE LAMBDAS ==========================
 
@@ -975,16 +983,14 @@ std::tuple<MTensor, float> msplat_train_step(
 
     auto encode_prefix_map = [&](id<MTLComputeCommandEncoder> enc) {
         uint32_t num_tiles_u32 = (uint32_t)num_tiles;
-        // 1. scatter_to_prealloc_bins
+        // 1. count_tile_hits (exact per-tile counts)
         {
-            NSUInteger tpg = MIN(ctx->scatter_to_prealloc_bins_kernel_cpso.maxTotalThreadsPerThreadgroup, (NSUInteger)num_points);
-            [enc setComputePipelineState:ctx->scatter_to_prealloc_bins_kernel_cpso];
-            ENC_SCALAR(enc, num_points_u32, 0); ENC_BUF(enc, xys, 1); ENC_BUF(enc, depths, 2);
-            ENC_BUF(enc, radii_out, 3); ENC_BUF(enc, aabb, 4);
-            [enc setBytes:tile_bounds_arr->data() length:sizeof(*tile_bounds_arr) atIndex:5];
-            ENC_BUF(enc, g_tcache.tile_scatter_counters, 6);
-            ENC_BUF(enc, g_tcache.prealloc_bins, 7);
-            ENC_BUF(enc, g_tcache.overflow_flag, 8);
+            NSUInteger tpg = MIN(ctx->count_tile_hits_kernel_cpso.maxTotalThreadsPerThreadgroup, (NSUInteger)num_points);
+            [enc setComputePipelineState:ctx->count_tile_hits_kernel_cpso];
+            ENC_SCALAR(enc, num_points_u32, 0); ENC_BUF(enc, xys, 1);
+            ENC_BUF(enc, radii_out, 2); ENC_BUF(enc, aabb, 3);
+            [enc setBytes:tile_bounds_arr->data() length:sizeof(*tile_bounds_arr) atIndex:4];
+            ENC_BUF(enc, g_tcache.tile_scatter_counters, 5);
             [enc dispatchThreads:MTLSizeMake(num_points, 1, 1) threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -996,11 +1002,24 @@ std::tuple<MTensor, float> msplat_train_step(
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg2, 1, 1)];
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        // 3. bitonic_sort_per_tile (reads prealloc_bins, writes packed + tile_bins)
+        // 3. scatter_to_tile_keys (keys into each tile's [offset - count, offset) range)
+        {
+            NSUInteger tpg = MIN(ctx->scatter_to_tile_keys_kernel_cpso.maxTotalThreadsPerThreadgroup, (NSUInteger)num_points);
+            [enc setComputePipelineState:ctx->scatter_to_tile_keys_kernel_cpso];
+            ENC_SCALAR(enc, num_points_u32, 0); ENC_BUF(enc, xys, 1); ENC_BUF(enc, depths, 2);
+            ENC_BUF(enc, radii_out, 3); ENC_BUF(enc, aabb, 4);
+            [enc setBytes:tile_bounds_arr->data() length:sizeof(*tile_bounds_arr) atIndex:5];
+            ENC_BUF(enc, g_tcache.tile_fill, 6); ENC_BUF(enc, g_tcache.isect_keys, 7);
+            ENC_BUF(enc, g_tcache.tile_offsets, 8); ENC_BUF(enc, g_tcache.tile_scatter_counters, 9);
+            ENC_SCALAR(enc, capacity_u32, 10);
+            [enc dispatchThreads:MTLSizeMake(num_points, 1, 1) threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+        }
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        // 4. bitonic_sort_per_tile (sorts keys, writes packed + tile_bins)
         {
             [enc setComputePipelineState:ctx->bitonic_sort_per_tile_kernel_cpso];
             ENC_BUF(enc, g_tcache.tile_offsets, 0); ENC_BUF(enc, g_tcache.tile_scatter_counters, 1);
-            ENC_BUF(enc, g_tcache.prealloc_bins, 2);
+            ENC_BUF(enc, g_tcache.isect_keys, 2);
             ENC_BUF(enc, gaussian_ids, 3);
             ENC_SCALAR(enc, num_tiles_u32, 4);
             ENC_BUF(enc, xys, 5); ENC_BUF(enc, conics, 6);
@@ -1008,6 +1027,7 @@ std::tuple<MTensor, float> msplat_train_step(
             ENC_BUF(enc, packed_xy_opac, 9); ENC_BUF(enc, packed_conic, 10); ENC_BUF(enc, packed_rgb, 11);
             ENC_BUF(enc, tile_bins, 12);
             ENC_SCALAR(enc, capacity_u32, 13);
+            ENC_BUF(enc, g_tcache.sort_scratch, 14);
             [enc dispatchThreadgroups:MTLSizeMake(num_tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
     };
@@ -1217,7 +1237,7 @@ std::tuple<MTensor, float> msplat_train_step(
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         // tile_bins written by sort kernel, tile_counts no longer used
         [blit fillBuffer:loss_sum.buffer() range:NSMakeRange(0, loss_sum.nbytes()) value:0];
-        [blit fillBuffer:g_tcache.overflow_flag.buffer() range:NSMakeRange(0, g_tcache.overflow_flag.nbytes()) value:0];
+        [blit fillBuffer:g_tcache.tile_fill.buffer() range:NSMakeRange(0, g_tcache.tile_fill.nbytes()) value:0];
         [blit fillBuffer:g_tcache.tile_scatter_counters.buffer() range:NSMakeRange(0, g_tcache.tile_scatter_counters.nbytes()) value:0];
         [blit fillBuffer:v_xy.buffer() range:NSMakeRange(0, v_xy.nbytes()) value:0];
         [blit fillBuffer:v_conic.buffer() range:NSMakeRange(0, v_conic.nbytes()) value:0];

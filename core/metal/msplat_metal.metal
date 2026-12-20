@@ -2104,60 +2104,113 @@ kernel void pack_sorted_gaussians_kernel(
 }
 
 // ===== Tile-Local Sorting Kernels =====
-// Pre-allocated per-tile bins: scatter directly to fixed-size bins, then sort in-place.
-// Eliminates count→prefix_sum→scatter pipeline (3 dispatches + 3 barriers saved).
+// count_tile_hits -> prefix_sum -> scatter_to_tile_keys -> sort_tiles. Tiles are
+// unbounded: every intersection gets a slot in one compact key array (sized by the
+// host from recent totals; writes past `capacity` are dropped, never out of bounds).
 
 #define SORT_TG_SIZE 256
-#define MAX_TILE_ELEMS 2048
+#define SORT_RUN 2048   // keys sorted at once in threadgroup memory (16 KB of uint64)
 
-// Scatter each gaussian's intersections directly into pre-allocated per-tile bins.
-// Each tile gets MAX_TILE_ELEMS slots. Per-tile atomics track fill count.
-kernel void scatter_to_prealloc_bins_kernel(
+// Exact per-tile intersection counts.
+kernel void count_tile_hits_kernel(
+    constant uint& num_points               [[buffer(0)]],
+    constant float* xys                     [[buffer(1)]],
+    constant int* radii                     [[buffer(2)]],
+    constant float* aabb                    [[buffer(3)]],
+    constant uint3& tile_bounds             [[buffer(4)]],
+    device atomic_uint* tile_counts         [[buffer(5)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= num_points || radii[idx] <= 0) return;
+    uint2 tile_min, tile_max;
+    get_tile_bbox(read_packed_float2(xys, idx), read_packed_float2(aabb, idx), (int3)tile_bounds, tile_min, tile_max);
+    for (uint i = tile_min.y; i < tile_max.y; i++)
+        for (uint j = tile_min.x; j < tile_max.x; j++)
+            atomic_fetch_add_explicit(&tile_counts[i * tile_bounds.x + j], 1u, memory_order_relaxed);
+}
+
+// Write each intersection's (depth, gaussian) key into its tile's range
+// [tile_offsets - tile_counts, tile_offsets) of the compact key array.
+kernel void scatter_to_tile_keys_kernel(
     constant uint& num_points               [[buffer(0)]],
     constant float* xys                     [[buffer(1)]],
     constant float* depths                  [[buffer(2)]],
     constant int* radii                     [[buffer(3)]],
     constant float* aabb                    [[buffer(4)]],
     constant uint3& tile_bounds             [[buffer(5)]],
-    device atomic_uint* scatter_counters    [[buffer(6)]],
-    device uint64_t* prealloc_bins          [[buffer(7)]],
-    device atomic_uint* overflow_flag       [[buffer(8)]],
+    device atomic_uint* tile_fill           [[buffer(6)]],
+    device uint64_t* isect_keys             [[buffer(7)]],
+    constant int* tile_offsets              [[buffer(8)]],
+    constant int* tile_counts               [[buffer(9)]],
+    constant uint& capacity                 [[buffer(10)]],
     uint idx [[thread_position_in_grid]]
 ) {
-    if (idx >= num_points) return;
-    if (radii[idx] <= 0) return;
-
-    float2 center = read_packed_float2(xys, idx);
+    if (idx >= num_points || radii[idx] <= 0) return;
     uint2 tile_min, tile_max;
-    get_tile_bbox(center, read_packed_float2(aabb, idx), (int3)tile_bounds, tile_min, tile_max);
-
-    uint depth_bits = as_type<uint>(depths[idx]);
-
+    get_tile_bbox(read_packed_float2(xys, idx), read_packed_float2(aabb, idx), (int3)tile_bounds, tile_min, tile_max);
+    uint64_t key_lo = (uint64_t)as_type<uint>(depths[idx]) << 32 | (uint64_t)idx;
     for (uint i = tile_min.y; i < tile_max.y; i++) {
         for (uint j = tile_min.x; j < tile_max.x; j++) {
-            uint tile_id = i * tile_bounds.x + j;
-            uint pos = atomic_fetch_add_explicit(&scatter_counters[tile_id], 1u, memory_order_relaxed);
-            if (pos >= MAX_TILE_ELEMS) {
-                // Clamp counter so prefix_sum sees at most MAX_TILE_ELEMS
-                atomic_store_explicit(&scatter_counters[tile_id], MAX_TILE_ELEMS, memory_order_relaxed);
-                atomic_store_explicit(overflow_flag, 1u, memory_order_relaxed);
-                continue;
-            }
-            prealloc_bins[(uint64_t)tile_id * MAX_TILE_ELEMS + pos] = ((uint64_t)depth_bits << 32) | (uint64_t)idx;
+            uint t = i * tile_bounds.x + j;
+            uint pos = atomic_fetch_add_explicit(&tile_fill[t], 1u, memory_order_relaxed);
+            uint dst = (uint)(tile_offsets[t] - tile_counts[t]) + pos;
+            if (dst < capacity) isect_keys[dst] = key_lo;
         }
     }
 }
 
-// Bitonic sort per tile in shared memory. Reads from pre-allocated bins.
-// Writes sorted packed data to contiguous output (using tile_offsets from prefix sum).
-// Also writes tile_bins for the rasterizer.
+// Sort up to SORT_RUN keys from `in` into threadgroup `data` (ascending). Uniform
+// control flow: every thread of the threadgroup must call it with the same count.
+static inline void bitonic_run(device const uint64_t* in, int count,
+                               threadgroup uint64_t* data, uint tid) {
+    int n = 1;
+    while (n < count) n <<= 1;
+    for (int i = (int)tid; i < n; i += SORT_TG_SIZE)
+        data[i] = (i < count) ? in[i] : 0xFFFFFFFFFFFFFFFFULL;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int k = 2; k <= n; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = (int)tid; i < (n >> 1); i += SORT_TG_SIZE) {
+                int pos = 2 * i - (i & (j - 1));
+                int partner = pos ^ j;
+                bool ascending = ((pos & k) == 0);
+                uint64_t a = data[pos];
+                uint64_t b = data[partner];
+                if ((a > b) == ascending) { data[pos] = b; data[partner] = a; }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+static inline void pack_key(uint64_t key, int global_idx,
+                            device int32_t* gaussian_ids_out,
+                            constant float* xys, constant float* conics,
+                            constant float* colors, constant float* opacities,
+                            device float* packed_xy_opac, device float* packed_conic,
+                            device float* packed_rgb) {
+    int32_t g_id = (int32_t)(key & 0xFFFFFFFF);
+    gaussian_ids_out[global_idx] = g_id;
+    float2 xy = read_packed_float2(xys, g_id);
+    float opac = 1.f / (1.f + exp(-opacities[g_id]));
+    write_packed_float3(packed_xy_opac, global_idx, {xy.x, xy.y, opac});
+    write_packed_float3(packed_conic, global_idx, read_packed_float3(conics, g_id));
+    write_packed_float3(packed_rgb, global_idx, read_packed_float3(colors, g_id));
+}
+
+// One threadgroup per tile: depth-sort the tile's keys, then write gaussian ids and
+// packed per-gaussian data in sorted order, plus tile_bins for the rasterizers.
+// Tiles up to SORT_RUN keys sort in threadgroup memory. Larger tiles (small renders,
+// where few tiles each cover much of the scene) sort SORT_RUN-key runs the same way,
+// then merge run pairs in device memory, ping-ponging with sort_scratch: a key's
+// output slot is its index in its run plus its rank in the partner run (binary
+// search; keys are unique because the low 32 bits are the gaussian index).
 kernel void bitonic_sort_per_tile_kernel(
     constant int* tile_offsets          [[buffer(0)]],
-    constant int* tile_counts_in        [[buffer(1)]],
-    constant uint64_t* prealloc_bins    [[buffer(2)]],
+    constant int* tile_counts           [[buffer(1)]],
+    device uint64_t* isect_keys         [[buffer(2)]],
     device int32_t* gaussian_ids_out    [[buffer(3)]],
     constant uint& num_tiles            [[buffer(4)]],
-    // Pack buffers (fused sort+pack: eliminates separate pack dispatch)
     constant float* xys                 [[buffer(5)]],
     constant float* conics              [[buffer(6)]],
     constant float* colors              [[buffer(7)]],
@@ -2167,69 +2220,56 @@ kernel void bitonic_sort_per_tile_kernel(
     device float* packed_rgb            [[buffer(11)]],
     device int* tile_bins               [[buffer(12)]],
     constant uint& capacity             [[buffer(13)]],
+    device uint64_t* sort_scratch       [[buffer(14)]],
     uint tg_id [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]]
 ) {
     if (tg_id >= num_tiles) return;
 
-    int count_raw = tile_counts_in[tg_id];
-    int count = min(count_raw, MAX_TILE_ELEMS);
-    // The output buffers hold `capacity` slots, sized by the host from recent totals,
-    // which can lag a growing scene: clamp this tile's range to fit. The tile is still
-    // sorted whole, so whatever falls off the end is its farthest gaussians.
+    // Clamp to the slots the key array actually holds (see scatter_to_tile_keys).
     int end = min(tile_offsets[tg_id], (int)capacity);
-    int start = min(tile_offsets[tg_id] - count, end);
-    int keep = end - start;
-
-    // Write tile_bins for rasterizer
-    if (tid == 0) {
-        write_packed_int2(tile_bins, tg_id, int2(start, end));
-    }
-
+    int start = min(tile_offsets[tg_id] - tile_counts[tg_id], end);
+    int count = end - start;
+    if (tid == 0) write_packed_int2(tile_bins, tg_id, int2(start, end));
     if (count == 0) return;
 
-    // Round up to next power of 2
-    int n = 1;
-    while (n < count) n <<= 1;
+    threadgroup uint64_t data[SORT_RUN];
+    device uint64_t* src = isect_keys + start;
 
-    threadgroup uint64_t data[MAX_TILE_ELEMS];
-
-    // Load from pre-allocated bins
-    uint64_t bin_base = (uint64_t)tg_id * MAX_TILE_ELEMS;
-    for (int i = (int)tid; i < n; i += SORT_TG_SIZE) {
-        data[i] = (i < count) ? prealloc_bins[bin_base + i] : 0xFFFFFFFFFFFFFFFFULL;
+    if (count <= SORT_RUN) {
+        bitonic_run(src, count, data, tid);
+        for (int i = (int)tid; i < count; i += SORT_TG_SIZE)
+            pack_key(data[i], start + i, gaussian_ids_out, xys, conics, colors, opacities,
+                     packed_xy_opac, packed_conic, packed_rgb);
+        return;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Bitonic sort (ascending on uint64 — depth in upper 32 bits)
-    for (int k = 2; k <= n; k <<= 1) {
-        for (int j = k >> 1; j > 0; j >>= 1) {
-            for (int i = (int)tid; i < (n >> 1); i += SORT_TG_SIZE) {
-                int pos = 2 * i - (i & (j - 1));
-                int partner = pos ^ j;
-                bool ascending = ((pos & k) == 0);
-                uint64_t a = data[pos];
-                uint64_t b = data[partner];
-                if ((a > b) == ascending) {
-                    data[pos] = b;
-                    data[partner] = a;
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int r0 = 0; r0 < count; r0 += SORT_RUN) {
+        int rc = min(SORT_RUN, count - r0);
+        bitonic_run(src + r0, rc, data, tid);
+        for (int i = (int)tid; i < rc; i += SORT_TG_SIZE) src[r0 + i] = data[i];
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    }
+
+    device uint64_t* dst = sort_scratch + start;
+    for (int w = SORT_RUN; w < count; w <<= 1) {
+        for (int i = (int)tid; i < count; i += SORT_TG_SIZE) {
+            int base = (i / (2 * w)) * (2 * w);
+            int mid = min(base + w, count), hi = min(base + 2 * w, count);
+            bool left = i < mid;
+            int lo_o = left ? mid : base, hi_o = left ? hi : mid;
+            uint64_t x = src[i];
+            int l = lo_o, r = hi_o;  // lower_bound of x in the partner run
+            while (l < r) { int m = (l + r) >> 1; if (src[m] < x) l = m + 1; else r = m; }
+            dst[base + (i - (left ? base : mid)) + (l - lo_o)] = x;
         }
+        threadgroup_barrier(mem_flags::mem_device);
+        device uint64_t* t = src; src = dst; dst = t;
     }
 
-    // Fused sort+pack: extract gaussian IDs, read per-gaussian data, write packed buffers
-    for (int i = (int)tid; i < keep; i += SORT_TG_SIZE) {
-        int32_t g_id = (int32_t)(data[i] & 0xFFFFFFFF);
-        int global_idx = start + i;
-        gaussian_ids_out[global_idx] = g_id;
-        float2 xy = read_packed_float2(xys, g_id);
-        float opac = 1.f / (1.f + exp(-opacities[g_id]));
-        write_packed_float3(packed_xy_opac, global_idx, {xy.x, xy.y, opac});
-        write_packed_float3(packed_conic, global_idx, read_packed_float3(conics, g_id));
-        write_packed_float3(packed_rgb, global_idx, read_packed_float3(colors, g_id));
-    }
+    for (int i = (int)tid; i < count; i += SORT_TG_SIZE)
+        pack_key(src[i], start + i, gaussian_ids_out, xys, conics, colors, opacities,
+                 packed_xy_opac, packed_conic, packed_rgb);
 }
 
 // ===== Radix Sort Kernels (legacy, kept for reference) =====
@@ -2760,7 +2800,9 @@ kernel void rasterize_forward_chunked_kernel(
     int2 full_range = read_packed_int2(tile_bins, tile_id);
     // Chunk sub-range
     int chunk_start = full_range.x + (int)(k * chunk_size);
-    int chunk_end = min(full_range.x + (int)((k + 1) * chunk_size), full_range.y);
+    // The last chunk takes the rest of the tile, so a low K_max never skips gaussians.
+    int chunk_end = (k + 1 == K_max) ? full_range.y
+                                    : min(full_range.x + (int)((k + 1) * chunk_size), full_range.y);
 
     // Output offset: k * num_pixels + pix_id
     uint out_offset = k * num_pixels + (uint)pix_id;
@@ -2998,7 +3040,9 @@ kernel void rasterize_backward_chunked_kernel(
     // Chunk sub-range
     int2 full_range = read_packed_int2(tile_bins, tile_id);
     int chunk_start = full_range.x + (int)(k * chunk_size);
-    int chunk_end = min(full_range.x + (int)((k + 1) * chunk_size), full_range.y);
+    // The last chunk takes the rest of the tile, so a low K_max never skips gaussians.
+    int chunk_end = (k + 1 == K_max) ? full_range.y
+                                    : min(full_range.x + (int)((k + 1) * chunk_size), full_range.y);
 
     if (chunk_start >= chunk_end || bin_final < chunk_start) {
         return; // empty chunk or no contributors

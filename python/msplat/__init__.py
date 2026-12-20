@@ -34,7 +34,7 @@ __all__ = [
     "load_dataset",
 ]
 
-__version__ = "1.2.2"
+__version__ = "1.2.3"
 
 
 def load_dataset(

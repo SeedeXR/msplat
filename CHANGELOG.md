@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.2.3 — No per-tile cap
+
+- **Tiles are no longer capped at 2048 gaussians.** The scatter kernel kept the first
+  2048 intersections per tile (in index order) and dropped the rest. In downscaled
+  phases a few tiles cover the whole scene: garden `-d 4` lost 42–67% of all
+  intersections at 81x52 px (24 tiles, up to ~16k per tile) and 13–39% at 162x105.
+  Now: exact per-tile counts (`count_tile_hits`) → prefix sum → keys scattered into
+  one compact array (`scatter_to_tile_keys`) → per-tile sort. Tiles up to 2048 keys
+  still sort in threadgroup memory; larger tiles sort 2048-key runs, then merge run
+  pairs in device memory (rank by binary search in the partner run).
+- The chunked rasterizers give the last depth chunk the rest of the tile, and the chunk
+  count/size follow the largest observed tile (up to 16 chunks).
+- `prealloc_bins` (`num_tiles * 2048 * 8` B, ~530 MB at 4K) is gone; intersection
+  storage is ~56 B per actual intersection, sized adaptively as in 1.2.2.
+- Removed the per-tile overflow warning and the `syncCB()` it forced every 100 steps.
+- Garden `-d 4` 7K: PSNR 27.33 vs 27.20, 25 s vs 29 s, ~165k vs ~240k gaussians
+  (missing gaussians had inflated the densify gradients). `-d 1` (default schedule)
+  and full-res `--num-downscales 0`: parity (24.95 vs 24.97, 25.80 vs 25.79).
+- Verified: per-tile depth order and uniqueness checked on GPU output (tiles up to
+  16k keys, 0 violations); capacity forced to 20k/60k stays in bounds.
+- CI: garden `-n 1500 -d 4 --eval` must reach PSNR > 26 (v1.2.2: ~23.9; now ~27.7).
+
 ## v1.2.2 — Adaptive intersection buffers + upstream rasterizer work
 
 - **Intersection buffers sized from observed totals.** `gaussian_ids` + `packed_*`

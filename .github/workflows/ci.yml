@@ -84,6 +84,21 @@ jobs:
           awk -v l="$loss" 'BEGIN { exit !(l != "" && l < 0.3) }' \
             || { echo "::error::loss $loss after resolution change — training diverged"; exit 1; }
 
+      - name: Overfull-tile regression (no per-tile cap at small renders)
+        run: |
+          SCENE=datasets/mipnerf360/garden
+          if [ ! -f "$SCENE/sparse/0/cameras.bin" ]; then
+            echo "garden dataset not present (LFS) — skipping"; exit 0
+          fi
+          # At -d 4 the first phase renders 81x52 px (24 tiles, up to ~16k gaussians per
+          # tile). v1.2.2 kept 2048 per tile and dropped the rest: eval PSNR ~23.9 here.
+          # Uncapped tiles reach ~27.7.
+          psnr=$(./build/msplat "$SCENE" -n 1500 -d 4 --eval --progress-every 0 -o /tmp/overfull.ply \
+                   | grep -o 'PSNR:  [0-9.]*' | tail -1 | awk '{print $2}')
+          echo "eval PSNR: $psnr"
+          awk -v p="$psnr" 'BEGIN { exit !(p != "" && p > 26) }' \
+            || { echo "::error::eval PSNR $psnr — gaussians likely dropped from overfull tiles"; exit 1; }
+
       - name: Man-page coverage (every CLI option is documented)
         run: |
           # roff escapes hyphens as "\-"; strip backslashes before matching.

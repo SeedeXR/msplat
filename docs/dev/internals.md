@@ -29,9 +29,12 @@ One training step encodes all work into a single `MPSCommandBuffer` and ends wit
 ```
 blit-zero loss_sum / counters       (GPU-side, no CPU memset)
 project_and_sh_forward              fused 3D→2D projection + SH color
-scatter_to_prealloc_bins            (tile_id<<16 | depth16) keys into per-tile bins
-prefix_sum (+2 helpers)             hierarchical scan of tile counts
-bitonic_sort_per_tile               256 thr/tile, sorts ≤2048/tile, packs xy/conic/rgb inline
+count_tile_hits                     exact per-tile intersection counts
+prefix_sum (+2 helpers)             hierarchical scan of tile counts → tile offsets
+scatter_to_tile_keys                (depth<<32 | gaussian) keys into one compact array
+bitonic_sort_per_tile               256 thr/tile; ≤2048 keys in threadgroup memory,
+                                    larger tiles: 2048-runs + device-memory merge;
+                                    packs xy/conic/rgb inline
 nd_rasterize_forward                8×8 threads/tile alpha compositing, early-exit
   (chunked + merge path for very deep tiles)
 ssim_h_fwd → ssim_v_fwd             separable 11-tap SSIM + L1 → atomic loss_sum
@@ -73,7 +76,8 @@ reclaims dead gaussians while growth halts. No kernel change; bounds peak memory
 
 Every `MTensor` is an `MTLBuffer` with `MTLResourceStorageModeShared` — CPU and GPU
 share pages; "upload/download" is pointer access. Dominant residents: gaussian
-params + 2× Adam moments (~700 B/splat ⇒ 3.5 M ≈ 2.5 GB), per-tile prealloc bins,
+params + 2× Adam moments (~700 B/splat ⇒ 3.5 M ≈ 2.5 GB), intersection buffers
+(~56 B per intersection, sized from the previous iterations' totals),
 and the decoded image set (currently all images decoded to float32 up-front).
 
 ## Conventions (state these wherever data crosses a boundary)
@@ -83,7 +87,7 @@ and the decoded image set (currently all images decoded to float32 up-front).
 - PLY: binary-little-endian, `f_rest` transposed to channel-major `[N,3,bases]`;
   the resume step rides in a `comment msplat v<step>` header line.
 - float32 throughout the kernels; tile = 16×16 px, raster threadgroup 8×8,
-  sort 256 threads/tile, 2048-bin per-tile cap.
+  sort 256 threads/tile, no per-tile cap (2048-key threadgroup runs).
 
 ## Frozen contracts (additive evolution only)
 
