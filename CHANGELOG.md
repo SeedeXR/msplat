@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.2.4 — Morton-ordered gaussians
+
+- **Upstream PR #8's Morton commit (77567d7):** gaussian arrays (params + Adam
+  moments) are sorted by Morton code of position at each densification, so the
+  per-gaussian stages read neighbouring addresses. It was left out of 1.2.2 because,
+  with the 2048-per-tile cap, Morton order turned the dropped gaussians into spatial
+  clusters (-0.1 to -0.2 dB, ~20% fewer gaussians). With the cap gone in 1.2.3 it is
+  quality-neutral: garden `-d 4` 7K PSNR 27.29 vs 27.26 (3 runs each), same gaussian
+  count; `-d 1` 24.95 vs 24.98 (2 runs, within noise). Faster on every paired run:
+  ~3.5% at `-d 4` (~165k gaussians), ~6% at `-d 1` (~730k).
+
 ## v1.2.3 — No per-tile cap
 
 - **Tiles are no longer capped at 2048 gaussians.** The scatter kernel kept the first
