@@ -85,7 +85,7 @@ msplat /path/to/scene --memory-budget 10
 - `--max-splats N` caps the gaussian count exactly; near the cap only the
   highest-error gaussians split, and at the cap the trainer prunes but stops
   growing, bounding peak memory. A cap below the scene's natural count costs
-  quality (about 0.2 dB on garden at 60–75% of it), so leave headroom. A full-res garden scene at 7K trains in
+  quality (measured 0.3 dB on garden capped at ~60% of it), so leave headroom. A full-res garden scene at 7K trains in
   ~4.9 GB resident on a 16 GB M4 (see [benchmarks](../benchmarks/)).
 - `--memory-budget GB` derives a cap from a memory budget.
 
