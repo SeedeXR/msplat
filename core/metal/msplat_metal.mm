@@ -1441,9 +1441,9 @@ int msplat_densify(
 ) {
     MetalContext* ctx = get_global_context();
 
-    // Worst case: each of N gaussians splits (2 children) + dups (1 copy) = 3N
-    int worst_case = 3 * N;
-    assert(worst_case <= buf_capacity && "gpu_densify: 3*N exceeds buf_capacity");
+    // Slots touched: N + 2*splits + dups <= 3N. A --max-splats-limited pass
+    // reserves less (Model::afterTrain), so never index past the buffers.
+    int worst_case = std::min(3 * N, buf_capacity);
 
     float log_size_fac = std::log(1.6f);
 

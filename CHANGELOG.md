@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.2.5 — Exact --max-splats ceiling
+
+- **`--max-splats` is now an exact ceiling with importance-ordered growth.**
+  Previously the cap was only checked before a densify pass: the pass that
+  crossed it admitted all its candidates (overshoot grows with scene density).
+  Now, when a pass could cross the cap, `afterTrain` raises the effective
+  gradient threshold to the budget-th largest candidate score (CPU
+  `nth_element` over the accumulated gradients, same formula as the classify
+  kernel): the highest-error gaussians grow first, the rest wait (budgeted
+  growth as in Rota Bulò et al., ECCV 2024). At/above the cap the pass still
+  prunes. No kernel change; capped passes also reserve less append capacity.
+- Uncapped runs and non-binding caps are unchanged by construction (the
+  budget branch only runs when `2*num_active > maxSplats`).
+
 ## v1.2.4 — Morton-ordered gaussians
 
 - **Upstream PR #8's Morton commit (77567d7):** gaussian arrays (params + Adam

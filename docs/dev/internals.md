@@ -63,9 +63,13 @@ GPU-resident classify → split/clone → cull → compact. Policy lives in
 `densify-size-thresh`), opacity < 0.1 culls, opacity resets every
 `reset-alpha-every` refines. Growth stops at `maxSteps/2`.
 
-**`--max-splats` cap:** at or above the cap, `afterTrain` raises the effective
-gradient threshold to `FLT_MAX`, so the densify pass *prunes only* — culling still
-reclaims dead gaussians while growth halts. No kernel change; bounds peak memory.
+**`--max-splats` cap:** an exact ceiling on growth. Every split or clone needs
+`avg_grad > threshold` and adds exactly one gaussian, so when a densify pass could
+cross the cap `afterTrain` raises the threshold to the budget-th largest score
+(CPU `nth_element` over the accumulated gradients): the highest-error candidates
+grow, the rest wait. At or above the cap the threshold is `FLT_MAX`, so the pass
+prunes only. No kernel change. The cap never deletes gaussians, so a point cloud
+that starts above it only shrinks by pruning.
 
 > Memory note: `ensureCapacity` allocates new backing buffers before freeing the
 > old on each grow, so transient allocation churns during densification (inflates

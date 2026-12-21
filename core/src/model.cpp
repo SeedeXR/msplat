@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -276,23 +278,54 @@ void Model::afterTrain(int step){
         if (doDensification){
             int numPointsBefore = num_active;
 
-            // --max-splats hard cap: at/above the cap we still run the densify pass
-            // (so pruning/culling continues to reclaim dead gaussians) but disable
-            // all growth by raising the split/clone gradient threshold out of reach.
-            // This bounds peak unified-memory on shared machines without a kernel change.
-            bool atCap = (maxSplats > 0 && num_active >= maxSplats);
-            float effGradThresh = atCap ? std::numeric_limits<float>::max() : densifyGradThresh;
-            ensureCapacity(atCap ? num_active : 3 * num_active);  // worst case: every gaussian splits
+            // --max-splats is an exact ceiling. Every split or clone needs
+            // avg_grad > threshold and adds exactly one gaussian (a split culls its
+            // parent), so growth = #candidates. When the step could cross the cap,
+            // raise the threshold to the budget-th largest gradient score: the top
+            // candidates grow, the rest wait (budgeted growth as in Rota Bulò et al.,
+            // ECCV 2024). Pruning still runs at/over the cap.
+            float half_max_dim = 0.5f * static_cast<float>((std::max)(lastWidth, lastHeight));
+            float effGradThresh = densifyGradThresh;
+            int growthSlots = 2 * num_active;  // worst case: every gaussian splits
+            if (maxSplats > 0 && 2 * num_active > maxSplats) {
+                int budget = maxSplats - num_active;
+                if (budget <= 0) {
+                    effGradThresh = std::numeric_limits<float>::max();
+                    growthSlots = 0;
+                } else {
+                    msplat_gpu_sync();
+                    const float *g = xysGradNorm.data<float>(), *vc = visCounts.data<float>();
+                    std::vector<float> score;
+                    score.reserve(num_active);
+                    for (int i = 0; i < num_active; i++)  // same formula as densify_classify_kernel
+                        if (vc[i] > 0.0f) {
+                            float s = (g[i] / vc[i]) * half_max_dim;
+                            if (s > densifyGradThresh) score.push_back(s);
+                        }
+                    if ((int)score.size() > budget) {
+                        std::nth_element(score.begin(), score.begin() + (budget - 1), score.end(),
+                                         std::greater<float>());
+                        // Strictly above the budget-th score leaves <= budget-1 candidates;
+                        // the 1e-5 margin absorbs CPU-vs-GPU float rounding.
+                        effGradThresh = score[budget - 1] * (1.0f + 1e-5f);
+                    }
+                    // +4 slack: the 1e-5 margin makes >budget candidates all but
+                    // impossible, but a tight capacity would turn "all but" into an
+                    // out-of-bounds append. Four spare rows close that for free.
+                    growthSlots = 2 * budget + 4;
+                }
+            }
+            ensureCapacity(num_active + growthSlots);
 
             // Fill random samples for splits (CPU randn, shared memory)
             {
                 std::mt19937 rng(step);
                 std::normal_distribution<float> dist(0.0f, 1.0f);
                 float *p = densify_random_samples.data<float>();
-                for (int64_t i = 0; i < 2 * num_active * 3; i++) p[i] = dist(rng);
+                int64_t n = 3 * (int64_t)(std::min)(2 * num_active, buf_capacity);  // split k reads [2k, 2k+1]
+                for (int64_t i = 0; i < n; i++) p[i] = dist(rng);
             }
 
-            float half_max_dim = 0.5f * static_cast<float>((std::max)(lastWidth, lastHeight));
             int check_screen = (step < stopScreenSizeAt) ? 1 : 0;
             bool checkHuge = step > refineEvery * resetAlphaEvery;
             int fr_stride = (int)featuresRest_buf.stride0();
