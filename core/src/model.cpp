@@ -278,41 +278,64 @@ void Model::afterTrain(int step){
         if (doDensification){
             int numPointsBefore = num_active;
 
-            // --max-splats is an exact ceiling. Every split or clone needs
-            // avg_grad > threshold and adds exactly one gaussian (a split culls its
-            // parent), so growth = #candidates. When the step could cross the cap,
-            // raise the threshold to the budget-th largest gradient score: the top
-            // candidates grow, the rest wait (budgeted growth as in Rota Bulò et al.,
-            // ECCV 2024). Pruning still runs at/over the cap.
+            // --max-splats is an exact ceiling on growth. The classify kernel
+            // can set BOTH flags on one gaussian (small scale but big on
+            // screen): 2 split children + 1 dup copy, parent culled = net +2,
+            // 3 append slots. So candidates carry a gain of 1 or 2, and the
+            // uncapped worst case is 3 appended slots per gaussian.
             float half_max_dim = 0.5f * static_cast<float>((std::max)(lastWidth, lastHeight));
+            int check_screen = (step < stopScreenSizeAt) ? 1 : 0;
             float effGradThresh = densifyGradThresh;
-            int growthSlots = 2 * num_active;  // worst case: every gaussian splits
-            if (maxSplats > 0 && 2 * num_active > maxSplats) {
+            int growthSlots = 3 * num_active;
+            if (maxSplats > 0) {
                 int budget = maxSplats - num_active;
                 if (budget <= 0) {
                     effGradThresh = std::numeric_limits<float>::max();
                     growthSlots = 0;
-                } else {
+                } else if (2 * num_active > budget) {
+                    // The pass could cross the cap: mirror the classify rules
+                    // (densify_classify_kernel — keep the two in step), take
+                    // the highest-error candidates while their combined gain
+                    // fits the budget, and raise the threshold to exclude the
+                    // rest (budgeted growth as in Rota Bulo et al., ECCV 2024).
                     msplat_gpu_sync();
                     const float *g = xysGradNorm.data<float>(), *vc = visCounts.data<float>();
-                    std::vector<float> score;
-                    score.reserve(num_active);
-                    for (int i = 0; i < num_active; i++)  // same formula as densify_classify_kernel
-                        if (vc[i] > 0.0f) {
-                            float s = (g[i] / vc[i]) * half_max_dim;
-                            if (s > densifyGradThresh) score.push_back(s);
-                        }
-                    if ((int)score.size() > budget) {
-                        std::nth_element(score.begin(), score.begin() + (budget - 1), score.end(),
-                                         std::greater<float>());
-                        // Strictly above the budget-th score leaves <= budget-1 candidates;
-                        // the 1e-5 margin absorbs CPU-vs-GPU float rounding.
-                        effGradThresh = score[budget - 1] * (1.0f + 1e-5f);
+                    const float *sc = scales_buf.data<float>(), *m2d = max2DSize.data<float>();
+                    struct Cand { float score; int gain; int slots; };
+                    std::vector<Cand> cand;
+                    cand.reserve(num_active);
+                    for (int i = 0; i < num_active; i++) {
+                        if (vc[i] <= 0.0f) continue;
+                        float s = (g[i] / vc[i]) * half_max_dim;
+                        if (!(s > densifyGradThresh)) continue;
+                        float max_scale = (std::max)({std::exp(sc[i * 3]),
+                                                      std::exp(sc[i * 3 + 1]),
+                                                      std::exp(sc[i * 3 + 2])});
+                        bool is_large = max_scale > densifySizeThresh;
+                        bool do_split = is_large || (check_screen && m2d[i] > splitScreenSize);
+                        bool do_dup = !is_large;
+                        int gain = (do_split ? 1 : 0) + (do_dup ? 1 : 0);
+                        cand.push_back({s, gain, (do_split ? 2 : 0) + (do_dup ? 1 : 0)});
                     }
-                    // +4 slack: the 1e-5 margin makes >budget candidates all but
-                    // impossible, but a tight capacity would turn "all but" into an
-                    // out-of-bounds append. Four spare rows close that for free.
-                    growthSlots = 2 * budget + 4;
+                    std::sort(cand.begin(), cand.end(),
+                              [](const Cand &a, const Cand &b) { return a.score > b.score; });
+                    size_t m = 0;
+                    int gainSum = 0, slotSum = 0;
+                    while (m < cand.size() && gainSum + cand[m].gain <= budget) {
+                        gainSum += cand[m].gain;
+                        slotSum += cand[m].slots;
+                        m++;
+                    }
+                    if (m < cand.size()) {
+                        // Admit strictly above the first excluded score. Ties at
+                        // the boundary are excluded on both sides (undergrow,
+                        // never overshoot); the 1e-5 margin absorbs CPU-vs-GPU
+                        // float rounding of the division.
+                        effGradThresh = cand[m].score * (1.0f + 1e-5f);
+                    }
+                    // +6 slack: two extra borderline candidates the GPU admits
+                    // but the CPU did not count (worst gain pattern) still fit.
+                    growthSlots = slotSum + 6;
                 }
             }
             ensureCapacity(num_active + growthSlots);
@@ -326,7 +349,6 @@ void Model::afterTrain(int step){
                 for (int64_t i = 0; i < n; i++) p[i] = dist(rng);
             }
 
-            int check_screen = (step < stopScreenSizeAt) ? 1 : 0;
             bool checkHuge = step > refineEvery * resetAlphaEvery;
             int fr_stride = (int)featuresRest_buf.stride0();
 

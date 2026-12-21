@@ -1441,9 +1441,10 @@ int msplat_densify(
 ) {
     MetalContext* ctx = get_global_context();
 
-    // Slots touched: N + 2*splits + dups <= 3N. A --max-splats-limited pass
-    // reserves less (Model::afterTrain), so never index past the buffers.
-    int worst_case = std::min(3 * N, buf_capacity);
+    // Slots touched: N + 2*splits + dups <= 4N (split and dup flags can
+    // coexist on one gaussian). A --max-splats-limited pass reserves less
+    // (Model::afterTrain), so never index past the buffers.
+    int worst_case = std::min(4 * N, buf_capacity);
 
     float log_size_fac = std::log(1.6f);
 

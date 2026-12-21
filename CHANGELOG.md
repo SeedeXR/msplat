@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.2.6 — Cap honors double-flag growth
+
+- **Fixes v1.2.5's budget math:** the classify kernel can set split AND dup on
+  one gaussian (small scale, big on screen, before `stop-screen-size-at`),
+  a net gain of 2 and 3 append slots. v1.2.5 assumed +1/candidate, so near the
+  cap it could overshoot and, with a tight buffer, append out of bounds. The
+  budget now mirrors the kernel's split/dup rules (scale + screen tests),
+  selects the highest-error candidates whose combined gain fits, and reserves
+  the slots they actually use (+6 rounding slack). Ties at the boundary
+  undergrow rather than overshoot.
+- The uncapped reserve grows from 3N to 4N slots (the same double-flag case;
+  pre-existing since the original cap), and the Metal-side dispatch bound
+  follows.
+
+
 ## v1.2.5 — Exact --max-splats ceiling
 
 - **`--max-splats` is now an exact ceiling with importance-ordered growth.**

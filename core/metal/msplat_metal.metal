@@ -3607,7 +3607,10 @@ kernel void ssim_v_bwd_kernel(
 #define DENSIFY_SPLIT   1
 #define DENSIFY_DUP     2
 
-// Classify each gaussian as split, dup, or nothing based on gradient and scale thresholds.
+// Classify each gaussian as split, dup, or nothing based on gradient and scale
+// thresholds. BOTH flags can be set (small scale, big on screen): 3 appends,
+// net +2. Model::afterTrain's --max-splats budget mirrors these rules on the
+// CPU — change them together.
 kernel void densify_classify_kernel(
     constant int& N,
     constant float* xys_grad_norm    [[buffer(1)]],
